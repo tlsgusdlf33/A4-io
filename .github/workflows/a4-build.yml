@@ -1,0 +1,219 @@
+# 주간 점검 날짜: 2026-12-21
+name: a4-build
+
+"on":
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/a4-build.yml"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: a4-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERSION: "1.0.0"
+    steps:
+      - name: Checkout public repo
+        uses: actions/checkout@v4
+        with:
+          path: public
+          persist-credentials: false
+
+      - name: Checkout private A4
+        uses: actions/checkout@v4
+        with:
+          repository: tlsgusdlf33/A4
+          ref: claude/google-drive-monitoring-5tic5s
+          token: ${{ secrets.A4_TOKEN }}
+          path: private
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependency
+        run: python -m pip install --disable-pip-version-check "olefile==0.47"
+
+      - name: Test read_msg.py
+        working-directory: private
+        run: |
+          python -m py_compile tools/read_msg.py
+          python - <<'PY'
+          import importlib.util
+          import struct
+
+          spec = importlib.util.spec_from_file_location("read_msg", "tools/read_msg.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          # html_to_text: 태그 제거, 줄바꿈, 엔티티, script 제거
+          html = "<p>Hello<br>World &amp; test</p><script>ignored()</script>"
+          assert mod.html_to_text(html) == "Hello\nWorld & test", mod.html_to_text(html)
+
+          # rtf_to_text: 제어어 제거와 문단 분리
+          rtf = rb"{\rtf1\ansi Hello\par World}"
+          text = mod.rtf_to_text(rtf)
+          assert "Hello" in text and "World" in text, text
+
+          # rtf_decompress: 비압축(MELA) 경로
+          payload = rb"{\rtf1\ansi plain}"
+          header = struct.pack("<4I", len(payload) + 12, len(payload), 0x414C454D, 0)
+          assert mod.rtf_decompress(header + payload) == payload
+          # 짧은 입력과 알 수 없는 magic은 빈 결과
+          assert mod.rtf_decompress(b"short") == b""
+          bad = struct.pack("<4I", 16, 0, 0x12345678, 0)
+          assert mod.rtf_decompress(bad) == b""
+
+          # _decode: UTF-16LE
+          assert mod._decode("제목".encode("utf-16-le"), "001F") == "제목"
+
+          print("synthetic tests passed: html_to_text, rtf_to_text, rtf_decompress, _decode")
+          PY
+          set +e
+          usage="$(python tools/read_msg.py 2>&1)"
+          code=$?
+          set -e
+          if [ "$code" -ne 1 ]; then
+            echo "expected exit code 1 with no arguments, got $code"
+            exit 1
+          fi
+          case "$usage" in
+            *사용법*) echo "usage output confirmed (exit code 1 as expected)" ;;
+            *) echo "usage output missing"; exit 1 ;;
+          esac
+
+      - name: Package tools only
+        run: |
+          python - <<'PY'
+          import os
+          import zipfile
+
+          version = os.environ["VERSION"]
+          run_number = os.environ["GITHUB_RUN_NUMBER"]
+          archive = f"dist/a4-tools-{version}-build{run_number}.zip"
+          members = [
+              "tools/read_msg.py",
+              "tools/msg_to_txt.ps1",
+              "tools/점검_런북.md",
+          ]
+          os.makedirs("dist", exist_ok=True)
+          with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+              for member in members:
+                  zf.write(os.path.join("private", member), member)
+          with zipfile.ZipFile(archive) as zf:
+              names = zf.namelist()
+          assert names == members, names
+          print(f"packaged {archive} with {len(names)} files")
+          PY
+
+      - name: Security check public tree
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+
+          root = "public"
+          found = []
+          for dirpath, dirnames, filenames in os.walk(root):
+              if ".git" in dirnames:
+                  dirnames.remove(".git")
+              for name in filenames:
+                  found.append(os.path.relpath(os.path.join(dirpath, name), root))
+          found.sort()
+          expected = [".github/workflows/a4-build.yml"]
+          if found != expected:
+              print(f"security check failed: public tree must contain only {expected}, found {found}")
+              sys.exit(1)
+
+          secret_name = re.compile(
+              r"(?i)(^\.env($|\.)|\.(key|pem|jks|keystore|p12|pfx)$|secret|credential|password|passwd|token)"
+          )
+          for path in found:
+              if secret_name.search(os.path.basename(path)):
+                  print(f"security check failed: secret-like file in public tree: {path}")
+                  sys.exit(1)
+
+          workflow = os.path.join(root, expected[0])
+          with open(workflow, encoding="utf-8") as fh:
+              lines = fh.read().splitlines()
+          literal_patterns = [
+              re.compile(r"gh[p]_[A-Za-z0-9]{20,}"),
+              re.compile(r"github[_]pat[_][A-Za-z0-9_]{20,}"),
+              re.compile(r"AKIA[0-9A-Z]{16}"),
+              re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+          ]
+          assignment = re.compile(r"(?i)\b(password|passwd|secret|token)\b\s*[:=]\s*\S+")
+          for number, line in enumerate(lines, 1):
+              for pattern in literal_patterns:
+                  if pattern.search(line):
+                      print(f"security check failed: hardcoded credential pattern at line {number}")
+                      sys.exit(1)
+              if assignment.search(line) and "secrets." not in line and "github.token" not in line:
+                  print(f"security check failed: hardcoded credential assignment at line {number}")
+                  sys.exit(1)
+          print("security check passed: public tree has only the workflow file, no secret files or hardcoded credentials")
+          PY
+
+      - name: Publish release to private A4
+        env:
+          GH_TOKEN: ${{ secrets.A4_TOKEN }}
+        run: |
+          tag="a4-tools-v${VERSION}-build${GITHUB_RUN_NUMBER}"
+          archive="dist/a4-tools-${VERSION}-build${GITHUB_RUN_NUMBER}.zip"
+          target="$(git -C private rev-parse HEAD)"
+          if gh release view "$tag" --repo tlsgusdlf33/A4 >/dev/null 2>&1; then
+            gh release delete "$tag" --repo tlsgusdlf33/A4 --yes --cleanup-tag
+          fi
+          gh release create "$tag" "$archive" \
+            --repo tlsgusdlf33/A4 \
+            --target "$target" \
+            --title "A4 tools ${VERSION} build ${GITHUB_RUN_NUMBER}" \
+            --notes "read_msg.py / msg_to_txt.ps1 / 점검 런북 패키지. 합성 입력 테스트 통과. 실제 .msg, Outlook COM, Drive 테스트는 수행하지 않음."
+          url="$(gh release view "$tag" --repo tlsgusdlf33/A4 --json url --jq .url)"
+          echo "release: $url"
+          echo "Release: $url" >> "$GITHUB_STEP_SUMMARY"
+          gh release list --repo tlsgusdlf33/A4 --limit 100 --json tagName --jq '.[].tagName' |
+          while IFS= read -r old_tag; do
+            case "$old_tag" in
+              a4-tools-*)
+                if [ "$old_tag" != "$tag" ]; then
+                  echo "deleting previous release: $old_tag"
+                  gh release delete "$old_tag" --repo tlsgusdlf33/A4 --yes --cleanup-tag
+                fi
+                ;;
+            esac
+          done
+
+      - name: Delete previous workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deleted=0
+          failed=0
+          ids="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100" --jq '.workflow_runs[].id' 2>/dev/null || true)"
+          for id in $ids; do
+            if [ "$id" = "$GITHUB_RUN_ID" ]; then
+              continue
+            fi
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/$id" >/dev/null 2>&1; then
+              deleted=$((deleted + 1))
+            else
+              failed=$((failed + 1))
+              echo "warning: could not delete previous run $id"
+            fi
+          done
+          echo "previous runs deleted: $deleted, failed: $failed (current run is deleted by the next build)"
